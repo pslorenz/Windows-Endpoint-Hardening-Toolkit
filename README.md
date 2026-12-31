@@ -8,7 +8,7 @@ This toolkit was created in response to an EDR near miss. EDR is great some time
 
 ## What It Does
 
-The base script and 13 modules create layered kill points across the entire attack chain. Each module is independently deployable and includes its own rollback instructions. Scripts can rundirect from powershell or in many cases, NinjaRMM or another RMM too.
+The base script and 13 modules create layered kill points across the entire attack chain. Each module is independently deployable and includes its own rollback instructions. Scripts can run directly from powershell or in many cases, NinjaRMM or another RMM too.
 
 The full stack, deployed in sequence, covers execution blocking (scripts, macros, LOLBins), credential protection (Credential Guard, LSA Protection, WDigest, NTLMv2), network hardening (DNS, NetBIOS, WPAD, LLMNR, SMB signing), detection (Sysmon, PowerShell logging, audit policy, Controlled Folder Access), and data protection (BitLocker, USB control).
 
@@ -47,7 +47,7 @@ Every script runs as System via NinjaRMM and logs to `C:\ProgramData\EndpointHar
 
 ## Support
 
-Please don't call me. I've written up some basic guidelines, so ehen a user calls with a problem after hardening, start with `docs/HELPDESK-RUNBOOK.md`. It maps common symptoms to specific modules and gives exact rollback commands.
+Please don't call me. I've written up some basic guidelines, so when a user calls with a problem after hardening, start with `docs/HELPDESK-RUNBOOK.md`. It maps common symptoms to specific modules and gives exact rollback commands.
 
 ## Requirements
 
