@@ -47,46 +47,28 @@ function Write-Log {
 }
 
 function New-RandomPassword {
-    param([int]$Length = 24)
-    $upper   = "ABCDEFGHJKLMNPQRSTUVWXYZ"
-    $lower   = "abcdefghijkmnopqrstuvwxyz"
-    $digits  = "23456789"
-    $symbols = "!@#$%^&*()-_=+[]{}?"
-    $all     = $upper + $lower + $digits + $symbols
+    param(
+        [int]$Length = 24
+    )
 
+    $charSet = "abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789!@#$%^&*-_=+"
     $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+    $securePassword = New-Object System.Security.SecureString
+
     try {
-        $getChar = {
-            param([string]$Charset)
-            $bytes = New-Object byte[] 4
-            $rng.GetBytes($bytes)
-            $idx = [BitConverter]::ToUInt32($bytes, 0) % $Charset.Length
-            return $Charset[$idx]
+        $bytes = New-Object byte[] $Length
+        $rng.GetBytes($bytes)
+
+        foreach ($byte in $bytes) {
+            $securePassword.AppendChar($charSet[$byte % $charSet.Length])
         }
 
-        $chars = [System.Collections.Generic.List[char]]::new()
-        $chars.Add((& $getChar $upper))
-        $chars.Add((& $getChar $lower))
-        $chars.Add((& $getChar $digits))
-        $chars.Add((& $getChar $symbols))
-
-        for ($i = $chars.Count; $i -lt $Length; $i++) {
-            $chars.Add((& $getChar $all))
-        }
-
-        # Fisher-Yates shuffle
-        for ($i = $chars.Count - 1; $i -gt 0; $i--) {
-            $bytes = New-Object byte[] 4
-            $rng.GetBytes($bytes)
-            $j = [BitConverter]::ToUInt32($bytes, 0) % ($i + 1)
-            $tmp = $chars[$i]
-            $chars[$i] = $chars[$j]
-            $chars[$j] = $tmp
-        }
-
-        return -join $chars
+        $securePassword.MakeReadOnly()
+        return $securePassword
     } finally {
-        $rng.Dispose()
+        if ($null -ne $rng) {
+            $rng.Dispose()
+        }
     }
 }
 
@@ -115,7 +97,7 @@ $existingAccount = Get-LocalUser -Name $AdminAccountName -ErrorAction SilentlyCo
 if ($existingAccount) {
     Write-Log "$AdminAccountName already exists - resetting password"
     try {
-        $securePass = ConvertTo-SecureString $Password -AsPlainText -Force
+        $securePass = $Password
         Set-LocalUser -Name $AdminAccountName -Password $securePass -ErrorAction Stop
         Enable-LocalUser -Name $AdminAccountName -ErrorAction SilentlyContinue
         Write-Log "Password reset successful" "SUCCESS"
@@ -125,7 +107,7 @@ if ($existingAccount) {
     }
 } else {
     try {
-        $securePass = ConvertTo-SecureString $Password -AsPlainText -Force
+        $securePass = $Password
         New-LocalUser -Name $AdminAccountName -Password $securePass `
             -FullName $AdminFullName -Description $AdminDescription `
             -PasswordNeverExpires -UserMayNotChangePassword `
@@ -198,13 +180,20 @@ Write-Log "  ROLLBACK:         net localgroup Administrators <username> /add"
 Write-Log "================================================================"
 
 if (-not $UseRmm) {
-    Write-Host ""
-    Write-Host "========================================================" -ForegroundColor Red
-    Write-Host "  ONE-TIME PASSWORD (NOT saved to disk log):" -ForegroundColor Red
-    Write-Host "  $Password" -ForegroundColor Yellow
-    Write-Host "========================================================" -ForegroundColor Red
-    Write-Host ""
-    Read-Host "Copy this password into your password manager, then press Enter to close" | Out-Null
+    $bstr = [System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($Password)
+    try {
+        $plainPassword = [System.Runtime.InteropServices.Marshal]::PtrToStringAuto($bstr)
+        Write-Host ""
+        Write-Host "========================================================" -ForegroundColor Red
+        Write-Host "  ONE-TIME PASSWORD (NOT saved to disk log):" -ForegroundColor Red
+        Write-Host "  $plainPassword" -ForegroundColor Yellow
+        Write-Host "========================================================" -ForegroundColor Red
+        Write-Host ""
+        Read-Host "Copy this password into your password manager, then press Enter to close" | Out-Null
+    } finally {
+        [System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
+        Remove-Variable plainPassword -ErrorAction SilentlyContinue
+    }
 } else {
     # RMM mode: uncomment custom field line below and avoid printing to stdout if your RMM logs activity output
     # Ninja-Property-Set localAdminAccount $AdminAccountName
