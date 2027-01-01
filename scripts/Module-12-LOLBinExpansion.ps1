@@ -1,3 +1,4 @@
+#Requires -Version 5.1
 #Requires -RunAsAdministrator
 <#
 .SYNOPSIS
@@ -233,7 +234,7 @@ Write-Log '    Remove-NetFirewallRule -DisplayName "Block <binary> Outbound"'
 Write-Log ""
 Write-Log "  ROLLBACK:"
 Write-Log "    # Remove all custom outbound blocks:"
-Write-Log '    Get-NetFirewallRule | Where-Object { $_.DisplayName -like "Block*Outbound*" } | Remove-NetFirewallRule'
+Write-Log '    Get-NetFirewallRule | Where-Object { $_.DisplayName -match "^Block (regsvr32|rundll32|msiexec|msdt|hh\.exe|pcalua|presentationhost|PowerShell ISE|MSBuild|InstallUtil|pwsh\.exe) Outbound" } | Remove-NetFirewallRule
 Write-Log "    # Restore MSDT:"
 Write-Log "    reg import '$LogDir\msdt-protocol-backup.reg'"
 Write-Log "    # Unblock pwsh.exe:"

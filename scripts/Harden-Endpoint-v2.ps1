@@ -1,3 +1,4 @@
+#Requires -Version 5.1
 #Requires -RunAsAdministrator
 <#
 .SYNOPSIS
@@ -36,6 +37,7 @@
       - Office macro blocking from internet
       - Audit policy for key security events
       - Windows Update enforced to auto-install
+      - WebDAV (WebClient) disabled
 .AUTHOR
     pslorenz
 
@@ -44,10 +46,10 @@
 
 .COPYRIGHT
     Copyright (c) 2026. Licensed under the MIT License.
-    
+
 .NOTES
     Version:  2.1
-    Deploy:   NinjaRMM or Run in Admin PowersHELL
+    Deploy:   NinjaRMM or Run in Admin PowerShell
     Test:     Deploy to ONE machine first. Verify for 24-48 hours.
     Rollback: Deploy Rollback-Hardening-v2.ps1 if issues arise.
     Reboot:   REQUIRED after first run for all changes to take effect.
@@ -64,10 +66,11 @@ $EnablePSLogging           = $true   # Full PS visibility (Script Block + Transc
 $DisablePowerShellV2       = $true   # Remove PS v2 (no logging, no AMSI)
 $EnableASRRules            = $true   # Attack Surface Reduction (requires Defender active)
 $RestrictMSIInstall        = $true   # Block MSI for standard users
-$SetProtectiveDNS          = $true   # Quad9 - blocks known malicious domains (you can use Umbrella if preferred, and if you use a client based DNS Filter, set this to false)
+$SetProtectiveDNS          = $true   # Quad9 - blocks known malicious domains (set to $false if using a client-based DNS filter)
 $HardenProcessIntegrity    = $true   # Exploit mitigations on explorer.exe, PS, etc.
 $BlockScriptHostNetwork    = $true   # Firewall: block wscript/cscript/mshta outbound
-$BlockWebDAV               = $true   # Blocks WebDav (used by attackers to bypass MotW, Smart Sceen, etc.)
+$BlockWebDAV               = $true   # Blocks WebDAV (used by attackers to bypass MotW, SmartScreen, etc.)
+$PreserveMotW              = $true   # Enforce SaveZoneInformation=2 (preserve Mark-of-the-Web)
 
 # --- ADDITIONAL HARDENING (safe for standalone workgroup machines) ---
 $DisableAutorun            = $true   # Block USB/CD autorun (common malware vector)
@@ -85,9 +88,9 @@ $BlockUntrustedFonts       = $true   # Mitigate font parsing exploits
 # ============================================================================
 # LOGGING SETUP
 # ============================================================================
-$LogDir  = "$env:ProgramData\EndpointHardening"
-$LogFile = "$LogDir\harden-$(Get-Date -Format 'yyyyMMdd-HHmmss').log"
-$BackupFile = "$LogDir\pre-hardening-backup-$(Get-Date -Format 'yyyyMMdd-HHmmss').reg"
+$LogDir     = "$env:ProgramData\EndpointHardening"
+$LogFile    = "$LogDir\harden-$(Get-Date -Format 'yyyyMMdd-HHmmss').log"
+$BackupFile = "$LogDir\pre-hardening-state-$(Get-Date -Format 'yyyyMMdd-HHmmss').json"
 New-Item -Path $LogDir -ItemType Directory -Force -ErrorAction SilentlyContinue | Out-Null
 
 $script:ErrorCount   = 0
@@ -133,7 +136,7 @@ function Set-RegistrySafe {
 # PRE-FLIGHT CHECKS
 # ============================================================================
 Write-Log "================================================================"
-Write-Log "  ENDPOINT HARDENING SCRIPT v2.0"
+Write-Log "  ENDPOINT HARDENING SCRIPT v2.1"
 Write-Log "  $(Get-Date -Format 'dddd, MMMM dd, yyyy h:mm tt')"
 Write-Log "================================================================"
 Write-Log "Computer:  $env:COMPUTERNAME"
@@ -150,10 +153,10 @@ try {
     $avProduct = Get-CimInstance -Namespace "root/SecurityCenter2" -ClassName "AntiVirusProduct" -ErrorAction SilentlyContinue |
                  Where-Object { $_.displayName -like "*Defender*" -and $_.productState -band 0x1000 }
     if ($avProduct) { $defenderActive = $true }
-    # Fallback check
+    # Fallback check (fixed double-negative; active Defender does not require Tamper Protection to be on)
     if (-not $defenderActive) {
         $mpStatus = Get-MpComputerStatus -ErrorAction SilentlyContinue
-        if ($mpStatus -and $mpStatus.AntivirusEnabled -and -not $mpStatus.IsTamperProtected -eq $false) {
+        if ($mpStatus -and $mpStatus.AntivirusEnabled -and $mpStatus.AMRunningMode -eq "Normal") {
             $defenderActive = $true
         }
     }
@@ -166,20 +169,64 @@ if (-not $defenderActive -and $EnableASRRules) {
 }
 
 # ============================================================================
+# PRE-FLIGHT STATE SNAPSHOT (for deterministic rollback)
+# ============================================================================
+try {
+    $dnsSnapshot = @(Get-NetAdapter | Where-Object { $_.Status -eq "Up" } | ForEach-Object {
+        $addr = Get-DnsClientServerAddress -InterfaceIndex $_.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue
+        [PSCustomObject]@{
+            InterfaceAlias = $_.Name
+            InterfaceIndex = $_.ifIndex
+            ServerAddresses = if ($addr) { @($addr.ServerAddresses) } else { @() }
+        }
+    })
+
+    $mpPrefPre = Get-MpPreference -ErrorAction SilentlyContinue
+    $asrSnapshot = if ($mpPrefPre -and $mpPrefPre.AttackSurfaceReductionRules_Ids) {
+        for ($i = 0; $i -lt $mpPrefPre.AttackSurfaceReductionRules_Ids.Count; $i++) {
+            [PSCustomObject]@{
+                Id     = $mpPrefPre.AttackSurfaceReductionRules_Ids[$i]
+                Action = $mpPrefPre.AttackSurfaceReductionRules_Actions[$i]
+            }
+        }
+    } else { @() }
+
+    $winrmSvc     = Get-Service -Name "WinRM" -ErrorAction SilentlyContinue
+    $webClientSvc = Get-Service -Name "WebClient" -ErrorAction SilentlyContinue
+
+    $snapshot = [PSCustomObject]@{
+        Timestamp     = (Get-Date -Format 'o')
+        ComputerName  = $env:COMPUTERNAME
+        ScriptVersion = "2.1"
+        DNS           = $dnsSnapshot
+        Services      = [PSCustomObject]@{
+            WinRM     = if ($winrmSvc)     { $winrmSvc.StartType.ToString() }     else { "NotFound" }
+            WebClient = if ($webClientSvc) { $webClientSvc.StartType.ToString() } else { "NotFound" }
+        }
+        ASRRules      = @($asrSnapshot)
+    }
+
+    $snapshot | ConvertTo-Json -Depth 5 | Out-File -FilePath $BackupFile -Encoding UTF8 -Force
+    Write-Log "Pre-flight state snapshot saved: $BackupFile"
+} catch {
+    Write-Log "Failed to write pre-flight snapshot: $_" "WARN"
+}
+
+# ============================================================================
 # 1. BLOCK WSCRIPT.EXE AND CSCRIPT.EXE
 #    IFEO debugger redirect - any attempt to run these silently fails.
 #    This single change kills the entire VBS dropper stage.
 # ============================================================================
 if ($BlockWScriptCScript) {
     Write-Log ""
-    Write-Log "--- [1/17] Blocking WScript and CScript (IFEO) ---"
+    Write-Log "--- [1/18] Blocking WScript and CScript (IFEO) ---"
     $targets = @("wscript.exe", "cscript.exe")
     foreach ($exe in $targets) {
         $regPath = "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\$exe"
         Set-RegistrySafe -Path $regPath -Name "Debugger" -Value "nul" -Type String -Description "Block $exe via IFEO"
     }
     Write-Log "WScript/CScript blocking complete" "SUCCESS"
-} else { Write-Log "[1/17] WScript/CScript blocking: SKIPPED" "SKIP" }
+} else { Write-Log "[1/18] WScript/CScript blocking: SKIPPED" "SKIP" }
 
 # ============================================================================
 # 2. POWERSHELL CONSTRAINED LANGUAGE MODE
@@ -188,12 +235,12 @@ if ($BlockWScriptCScript) {
 # ============================================================================
 if ($ConstrainPowerShell) {
     Write-Log ""
-    Write-Log "--- [2/17] PowerShell Constrained Language Mode ---"
+    Write-Log "--- [2/18] PowerShell Constrained Language Mode ---"
     try {
         [System.Environment]::SetEnvironmentVariable("__PSLockdownPolicy", "4", "Machine")
         Write-Log "Constrained Language Mode set (effective after reboot)" "SUCCESS"
     } catch { Write-Log "Failed: $_" "ERROR" }
-} else { Write-Log "[2/17] Constrained Language Mode: SKIPPED" "SKIP" }
+} else { Write-Log "[2/18] Constrained Language Mode: SKIPPED" "SKIP" }
 
 # ============================================================================
 # 3. POWERSHELL LOGGING
@@ -203,7 +250,7 @@ if ($ConstrainPowerShell) {
 # ============================================================================
 if ($EnablePSLogging) {
     Write-Log ""
-    Write-Log "--- [3/17] PowerShell Logging ---"
+    Write-Log "--- [3/18] PowerShell Logging ---"
 
     # Script Block Logging (Event ID 4104)
     $sbPath = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\PowerShell\ScriptBlockLogging"
@@ -229,20 +276,26 @@ if ($EnablePSLogging) {
         $psLogName = "Microsoft-Windows-PowerShell/Operational"
         $psLog = Get-WinEvent -ListLog $psLogName -ErrorAction SilentlyContinue
         if ($psLog -and $psLog.MaximumSizeInBytes -lt 104857600) {
-            wevtutil sl $psLogName /ms:104857600  # 100MB
-            Write-Log "  SET: PowerShell event log size -> 100MB"
+            $wevtOut = & wevtutil sl $psLogName /ms:104857600 2>&1
+            if ($LASTEXITCODE -eq 0) {
+                Write-Log "  SET: PowerShell event log size -> 100MB"
+            } else {
+                Write-Log "  FAIL: PowerShell event log resize (exit $LASTEXITCODE): $wevtOut" "ERROR"
+            }
         }
-    } catch {}
+    } catch {
+        Write-Log "  FAIL: PowerShell event log resize - $_" "ERROR"
+    }
 
     Write-Log "PowerShell Logging complete" "SUCCESS"
-} else { Write-Log "[3/17] PowerShell Logging: SKIPPED" "SKIP" }
+} else { Write-Log "[3/18] PowerShell Logging: SKIPPED" "SKIP" }
 
 # ============================================================================
 # 4. DISABLE POWERSHELL V2
 # ============================================================================
 if ($DisablePowerShellV2) {
     Write-Log ""
-    Write-Log "--- [4/17] Disable PowerShell v2 ---"
+    Write-Log "--- [4/18] Disable PowerShell v2 ---"
     try {
         $feature = Get-WindowsOptionalFeature -Online -FeatureName "MicrosoftWindowsPowerShellV2Root" -ErrorAction SilentlyContinue
         if ($feature -and $feature.State -eq "Enabled") {
@@ -252,7 +305,7 @@ if ($DisablePowerShellV2) {
             Write-Log "PowerShell v2 already disabled" "SUCCESS"
         }
     } catch { Write-Log "Failed: $_" "ERROR" }
-} else { Write-Log "[4/17] PowerShell v2: SKIPPED" "SKIP" }
+} else { Write-Log "[4/18] PowerShell v2: SKIPPED" "SKIP" }
 
 # ============================================================================
 # 5. ATTACK SURFACE REDUCTION RULES
@@ -260,7 +313,7 @@ if ($DisablePowerShellV2) {
 # ============================================================================
 if ($EnableASRRules) {
     Write-Log ""
-    Write-Log "--- [5/17] Attack Surface Reduction Rules ---"
+    Write-Log "--- [5/18] Attack Surface Reduction Rules ---"
 
     $asrRules = [ordered]@{
         "BE9BA2D9-53EA-4CDC-84E5-9B1EEEE46550" = @(1, "Block executable content from email/webmail")
@@ -293,14 +346,14 @@ if ($EnableASRRules) {
         }
         Write-Log "ASR Rules complete (15 rules)" "SUCCESS"
     } catch { Write-Log "Failed: $_" "ERROR" }
-} else { Write-Log "[5/17] ASR Rules: SKIPPED" "SKIP" }
+} else { Write-Log "[5/18] ASR Rules: SKIPPED" "SKIP" }
 
 # ============================================================================
 # 6. RESTRICT MSI INSTALLATION
 # ============================================================================
 if ($RestrictMSIInstall) {
     Write-Log ""
-    Write-Log "--- [6/17] Restrict MSI Installation ---"
+    Write-Log "--- [6/18] Restrict MSI Installation ---"
     $msiPath = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\Installer"
     Set-RegistrySafe $msiPath "DisableMSI" 1 "DWord" "Disable MSI for non-admins"
     Set-RegistrySafe $msiPath "DisableUserInstalls" 1 "DWord" "Disable user-initiated installs"
@@ -308,14 +361,14 @@ if ($RestrictMSIInstall) {
     # User-side key too
     Set-RegistrySafe "HKCU:\SOFTWARE\Policies\Microsoft\Windows\Installer" "AlwaysInstallElevated" 0 "DWord" "Prevent user AlwaysInstallElevated"
     Write-Log "MSI restrictions complete" "SUCCESS"
-} else { Write-Log "[6/17] MSI Restrictions: SKIPPED" "SKIP" }
+} else { Write-Log "[6/18] MSI Restrictions: SKIPPED" "SKIP" }
 
 # ============================================================================
 # 7. PROTECTIVE DNS (Quad9)
 # ============================================================================
 if ($SetProtectiveDNS) {
     Write-Log ""
-    Write-Log "--- [7/17] Protective DNS (Quad9) ---"
+    Write-Log "--- [7/18] Protective DNS (Quad9) ---"
     try {
         $adapters = Get-NetAdapter | Where-Object { $_.Status -eq "Up" }
         foreach ($adapter in $adapters) {
@@ -324,25 +377,20 @@ if ($SetProtectiveDNS) {
             Write-Log "  DNS set on: $($adapter.Name) ($($adapter.InterfaceDescription))"
         }
 
-        # Register Quad9 for DNS-over-HTTPS (Win 11 native)
-        $dohCommands = @(
-            "netsh dns add encryption server=9.9.9.9 dohtemplate=https://dns.quad9.net/dns-query autoupgrade=yes udpfallback=no",
-            "netsh dns add encryption server=149.112.112.112 dohtemplate=https://dns.quad9.net/dns-query autoupgrade=yes udpfallback=no"
-        )
-        foreach ($cmd in $dohCommands) {
-            Invoke-Expression $cmd 2>$null
-        }
+        # Register Quad9 for DNS-over-HTTPS (Win 11 native) - direct invocation, no Invoke-Expression
+        & netsh dns add encryption server=9.9.9.9 dohtemplate=https://dns.quad9.net/dns-query autoupgrade=yes udpfallback=no 2>$null | Out-Null
+        & netsh dns add encryption server=149.112.112.112 dohtemplate=https://dns.quad9.net/dns-query autoupgrade=yes udpfallback=no 2>$null | Out-Null
         Write-Log "  DoH configured for Quad9"
         Write-Log "Protective DNS complete" "SUCCESS"
     } catch { Write-Log "Failed: $_" "ERROR" }
-} else { Write-Log "[7/17] Protective DNS: SKIPPED" "SKIP" }
+} else { Write-Log "[7/18] Protective DNS: SKIPPED" "SKIP" }
 
 # ============================================================================
 # 8. PROCESS INTEGRITY HARDENING
 # ============================================================================
 if ($HardenProcessIntegrity) {
     Write-Log ""
-    Write-Log "--- [8/17] Process Integrity Hardening ---"
+    Write-Log "--- [8/18] Process Integrity Hardening ---"
     try {
         # System-wide DEP, ASLR, SEHOP
         Set-ProcessMitigation -System -Enable DEP, BottomUp, SEHOP -ErrorAction SilentlyContinue
@@ -368,19 +416,19 @@ if ($HardenProcessIntegrity) {
 
         Write-Log "Process integrity hardening complete" "SUCCESS"
     } catch { Write-Log "Failed: $_" "ERROR" }
-} else { Write-Log "[8/17] Process Integrity: SKIPPED" "SKIP" }
+} else { Write-Log "[8/18] Process Integrity: SKIPPED" "SKIP" }
 
 # ============================================================================
 # 9. FIREWALL - BLOCK SCRIPT HOST OUTBOUND
 # ============================================================================
 if ($BlockScriptHostNetwork) {
     Write-Log ""
-    Write-Log "--- [9/17] Firewall: Block Script Host Outbound ---"
+    Write-Log "--- [9/18] Firewall: Block Script Host Outbound ---"
     $fwTargets = @(
         @("$env:SystemRoot\System32\wscript.exe",    "Block WScript Outbound (x64)"),
         @("$env:SystemRoot\System32\cscript.exe",    "Block CScript Outbound (x64)"),
-        @("$env:SystemRoot\SysWOW64\wscript.exe",   "Block WScript Outbound (x86)"),
-        @("$env:SystemRoot\SysWOW64\cscript.exe",   "Block CScript Outbound (x86)"),
+        @("$env:SystemRoot\SysWOW64\wscript.exe",    "Block WScript Outbound (x86)"),
+        @("$env:SystemRoot\SysWOW64\cscript.exe",    "Block CScript Outbound (x86)"),
         @("$env:SystemRoot\System32\mshta.exe",      "Block MSHTA Outbound"),
         @("$env:SystemRoot\System32\certutil.exe",   "Block Certutil Outbound"),
         @("$env:SystemRoot\System32\bitsadmin.exe",  "Block BitsAdmin Outbound")
@@ -394,37 +442,37 @@ if ($BlockScriptHostNetwork) {
         } catch { Write-Log "  FW FAIL: $($target[1]) - $_" "WARN" }
     }
     Write-Log "Firewall rules complete" "SUCCESS"
-} else { Write-Log "[9/17] Firewall Script Blocking: SKIPPED" "SKIP" }
+} else { Write-Log "[9/18] Firewall Script Blocking: SKIPPED" "SKIP" }
 
 # ============================================================================
 # 10. DISABLE AUTORUN / AUTOPLAY
 # ============================================================================
 if ($DisableAutorun) {
     Write-Log ""
-    Write-Log "--- [10/17] Disable Autorun/Autoplay ---"
+    Write-Log "--- [10/18] Disable Autorun/Autoplay ---"
     # NoDriveTypeAutoRun: 0xFF = disable all drive types
     Set-RegistrySafe "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer" "NoDriveTypeAutoRun" 255 "DWord" "Disable autorun all drives"
     Set-RegistrySafe "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer" "NoAutorun" 1 "DWord" "Disable autorun"
     Set-RegistrySafe "HKLM:\SOFTWARE\Policies\Microsoft\Windows\Explorer" "NoAutoplayfornonVolume" 1 "DWord" "Disable autoplay non-volume devices"
     Write-Log "Autorun/Autoplay disabled" "SUCCESS"
-} else { Write-Log "[10/17] Autorun/Autoplay: SKIPPED" "SKIP" }
+} else { Write-Log "[10/18] Autorun/Autoplay: SKIPPED" "SKIP" }
 
 # ============================================================================
 # 11. DISABLE WDIGEST (plaintext credential caching)
 # ============================================================================
 if ($DisableWDigest) {
     Write-Log ""
-    Write-Log "--- [11/17] Disable WDigest Credential Caching ---"
+    Write-Log "--- [11/18] Disable WDigest Credential Caching ---"
     Set-RegistrySafe "HKLM:\SYSTEM\CurrentControlSet\Control\SecurityProviders\WDigest" "UseLogonCredential" 0 "DWord" "Disable WDigest plaintext creds"
     Write-Log "WDigest disabled" "SUCCESS"
-} else { Write-Log "[11/17] WDigest: SKIPPED" "SKIP" }
+} else { Write-Log "[11/18] WDigest: SKIPPED" "SKIP" }
 
 # ============================================================================
 # 12. DISABLE PS REMOTING / WinRM
 # ============================================================================
 if ($DisablePSRemoting) {
     Write-Log ""
-    Write-Log "--- [12/17] Disable PowerShell Remoting ---"
+    Write-Log "--- [12/18] Disable PowerShell Remoting ---"
     try {
         # Disable WinRM service
         Set-Service -Name WinRM -StartupType Disabled -ErrorAction SilentlyContinue
@@ -436,14 +484,14 @@ if ($DisablePSRemoting) {
 
         Write-Log "PS Remoting disabled" "SUCCESS"
     } catch { Write-Log "Failed: $_" "ERROR" }
-} else { Write-Log "[12/17] PS Remoting: SKIPPED" "SKIP" }
+} else { Write-Log "[12/18] PS Remoting: SKIPPED" "SKIP" }
 
 # ============================================================================
 # 13. ENFORCE WINDOWS FIREWALL + DISABLE REMOTE ASSISTANCE
 # ============================================================================
 if ($EnforceWindowsFirewall) {
     Write-Log ""
-    Write-Log "--- [13/17] Enforce Windows Firewall ---"
+    Write-Log "--- [13/18] Enforce Windows Firewall ---"
     try {
         Set-NetFirewallProfile -Profile Domain,Public,Private -Enabled True -ErrorAction Stop
         Write-Log "  Firewall enabled on all profiles"
@@ -456,7 +504,7 @@ if ($EnforceWindowsFirewall) {
 
 if ($DisableRemoteAssistance) {
     Set-RegistrySafe "HKLM:\SYSTEM\CurrentControlSet\Control\Remote Assistance" "fAllowToGetHelp" 0 "DWord" "Disable Remote Assistance"
-    Write-Log "[13/17] Remote Assistance disabled" "SUCCESS"
+    Write-Log "[13/18] Remote Assistance disabled" "SUCCESS"
 }
 
 # ============================================================================
@@ -464,7 +512,7 @@ if ($DisableRemoteAssistance) {
 # ============================================================================
 if ($DisableMacrosFromInternet) {
     Write-Log ""
-    Write-Log "--- [14/17] Office Macro and DDE Hardening ---"
+    Write-Log "--- [14/18] Office Macro and DDE Hardening ---"
     $officeApps = @("word", "excel", "powerpoint")
     foreach ($app in $officeApps) {
         $secPath = "HKLM:\SOFTWARE\Policies\Microsoft\Office\16.0\$app\security"
@@ -478,21 +526,21 @@ if ($DisableMacrosFromInternet) {
     Set-RegistrySafe "HKLM:\SOFTWARE\Microsoft\Office\16.0\Excel\Options" "DDEAllowed" 0 "DWord" "Disable Excel DDE"
     Set-RegistrySafe "HKLM:\SOFTWARE\Microsoft\Office\16.0\Excel\Options" "DDECleaned" 1 "DWord" "Excel DDE cleaned"
     Write-Log "Office macro/DDE hardening complete" "SUCCESS"
-} else { Write-Log "[14/17] Office Macros: SKIPPED" "SKIP" }
+} else { Write-Log "[14/18] Office Macros: SKIPPED" "SKIP" }
 
 # ============================================================================
 # 15. WINDOWS UPDATE + ADDITIONAL NETWORK HARDENING
 # ============================================================================
 if ($EnforceWindowsUpdate) {
     Write-Log ""
-    Write-Log "--- [15/17] Windows Update Enforcement ---"
+    Write-Log "--- [15/18] Windows Update Enforcement ---"
     $wuPath = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU"
     Set-RegistrySafe $wuPath "NoAutoUpdate" 0 "DWord" "Enable auto-update"
     Set-RegistrySafe $wuPath "AUOptions" 4 "DWord" "Auto download and install"
     Set-RegistrySafe $wuPath "ScheduledInstallDay" 0 "DWord" "Install every day"
     Set-RegistrySafe $wuPath "ScheduledInstallTime" 3 "DWord" "Install at 3 AM"
     Write-Log "Windows Update enforcement complete" "SUCCESS"
-} else { Write-Log "[15/17] Windows Update: SKIPPED" "SKIP" }
+} else { Write-Log "[15/18] Windows Update: SKIPPED" "SKIP" }
 
 if ($DisableLLMNR) {
     Set-RegistrySafe "HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\DNSClient" "EnableMulticast" 0 "DWord" "Disable LLMNR"
@@ -521,22 +569,29 @@ if ($BlockUntrustedFonts) {
 # ============================================================================
 if ($EnableAuditPolicy) {
     Write-Log ""
-    Write-Log "--- [16/17] Security Audit Policy ---"
+    Write-Log "--- [16/18] Security Audit Policy ---"
     $auditSettings = @(
-        @("Logon",                     "Success,Failure"),
-        @("Account Logon",             "Success,Failure"),
-        @("Process Creation",          "Success"),
-        @("Object Access",             "Failure"),
-        @("Policy Change",             "Success"),
-        @("Privilege Use",             "Failure"),
-        @("System",                    "Success,Failure"),
-        @("Account Management",        "Success,Failure")
+        @{ Type = "category";    Name = "Logon";              Success = "enable";  Failure = "enable"  },
+        @{ Type = "category";    Name = "Account Logon";      Success = "enable";  Failure = "enable"  },
+        @{ Type = "subcategory"; Name = "Process Creation";   Success = "enable";  Failure = "disable" },
+        @{ Type = "category";    Name = "Object Access";      Success = "disable"; Failure = "enable"  },
+        @{ Type = "category";    Name = "Policy Change";      Success = "enable";  Failure = "disable" },
+        @{ Type = "category";    Name = "Privilege Use";      Success = "disable"; Failure = "enable"  },
+        @{ Type = "category";    Name = "System";             Success = "enable";  Failure = "enable"  },
+        @{ Type = "category";    Name = "Account Management"; Success = "enable";  Failure = "enable"  }
     )
-    foreach ($audit in $auditSettings) {
+foreach ($audit in $auditSettings) {
         try {
-            auditpol /set /category:"$($audit[0])" /success:enable /failure:enable 2>$null | Out-Null
-            Write-Log "  Audit: $($audit[0]) -> $($audit[1])"
-        } catch {}
+            $flag = if ($audit.Type -eq "subcategory") { "/subcategory:$($audit.Name)" } else { "/category:$($audit.Name)" }
+            $apOut = & auditpol /set $flag "/success:$($audit.Success)" "/failure:$($audit.Failure)" 2>&1
+            if ($LASTEXITCODE -eq 0) {
+                Write-Log "  Audit: $($audit.Name) -> Success:$($audit.Success), Failure:$($audit.Failure)"
+            } else {
+                Write-Log "  Audit FAIL ($LASTEXITCODE): $($audit.Name) - $apOut" "ERROR"
+            }
+        } catch {
+            Write-Log "  Audit FAIL: $($audit.Name) - $_" "ERROR"
+        }
     }
 
     # Enable command line in process creation events (Event ID 4688)
@@ -544,25 +599,45 @@ if ($EnableAuditPolicy) {
 
     # Increase Security log size
     try {
-        wevtutil sl Security /ms:209715200  # 200MB
-        Write-Log "  Security event log size -> 200MB"
-    } catch {}
+        $secOut = & wevtutil sl Security /ms:209715200 2>&1  # 200MB
+        if ($LASTEXITCODE -eq 0) {
+            Write-Log "  Security event log size -> 200MB"
+        } else {
+            Write-Log "  FAIL: Security event log resize (exit $LASTEXITCODE): $secOut" "ERROR"
+        }
+    } catch {
+        Write-Log "  FAIL: Security event log resize - $_" "ERROR"
+    }
 
     Write-Log "Audit policy complete" "SUCCESS"
-} else { Write-Log "[16/17] Audit Policy: SKIPPED" "SKIP" }
+} else { Write-Log "[16/18] Audit Policy: SKIPPED" "SKIP" }
 
 # ============================================================================
-# 17. Block WebDAV
+# 17. BLOCK WEBDAV
 # ============================================================================
 if ($BlockWebDAV) {
-    Write-Log "--- [17/17] Disabling WebClient (WebDAV / MotW Bypass) ---"
-try {
-    Set-Service -Name "WebClient" -StartupType Disabled -ErrorAction SilentlyContinue
-    Stop-Service -Name "WebClient" -Force -ErrorAction SilentlyContinue
-    Write-Log "WebClient service disabled" "SUCCESS"
-} catch {
-    Write-Log "Failed to disable WebClient: $_" "WARN"
-}
+    Write-Log ""
+    Write-Log "--- [17/18] Disabling WebClient (WebDAV / MotW Bypass) ---"
+    try {
+        Set-Service -Name "WebClient" -StartupType Disabled -ErrorAction SilentlyContinue
+        Stop-Service -Name "WebClient" -Force -ErrorAction SilentlyContinue
+        Write-Log "WebClient service disabled" "SUCCESS"
+    } catch {
+        Write-Log "Failed to disable WebClient: $_" "WARN"
+    }
+} else { Write-Log "[17/18] Block WebDAV: SKIPPED" "SKIP" }
+
+# ============================================================================
+# 18. PRESERVE MARK-OF-THE-WEB (Zone.Identifier)
+#     Ensures downloaded files retain Zone.Identifier for SmartScreen & Office.
+#     SaveZoneInformation: 2 = Do not hide zone information (preserve MotW)
+# ============================================================================
+if ($PreserveMotW) {
+    Write-Log ""
+    Write-Log "--- [18/18] Preserving Mark-of-the-Web (SaveZoneInformation) ---"
+    Set-RegistrySafe "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Attachments" "SaveZoneInformation" 2 "DWord" "Preserve Zone.Identifier (MotW)"
+    Write-Log "Mark-of-the-Web preservation complete" "SUCCESS"
+} else { Write-Log "[18/18] Preserve MotW: SKIPPED" "SKIP" }
 
 # ============================================================================
 # SUMMARY
