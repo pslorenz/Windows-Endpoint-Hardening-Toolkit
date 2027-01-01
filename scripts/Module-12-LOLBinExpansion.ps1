@@ -238,6 +238,6 @@ Write-Log '    Get-NetFirewallRule | Where-Object { $_.DisplayName -match "^Bloc
 Write-Log "    # Restore MSDT:"
 Write-Log "    reg import '$LogDir\msdt-protocol-backup.reg'"
 Write-Log "    # Unblock pwsh.exe:"
-Write-Log '    Remove-Item "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\pwsh.exe" -Recurse -Force'
+Write-Log "    Remove-Item "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\pwsh.exe" -Recurse -Force'"
 Write-Log "================================================================"
 exit 0
